@@ -1,0 +1,46 @@
+{
+ "exe": "bin/sfnx",
+ "args": [
+  "--native",
+  "models/Qwen38-Flash-Next-NVFP4-sfnx/Qwen38-Flash-Next-NVFP4-sfnx-00001-of-00003.gguf",
+  "--mtp",
+  "data/mtp-rt",
+  "--draft-vocab",
+  "data/draft_vocab_en.bin",
+  "--max-context",
+  "262144",
+  "--spec",
+  "4",
+  "--lookup",
+  "4",
+  "--conversation-cache-mib",
+  "6144",
+  "--batch",
+  "3"
+ ],
+ "cwd": ".",
+ "env": {
+  "FNX_EXPERT_RAM_GIB": "16",
+  "FNX_MTP_EXPERTS": "q2_0",
+  "FNX_RING_F32": "0"
+ },
+ "tokenizer": "data/tokenizer",
+ "model_name": "Qwen3.8-Flash-Next",
+ "log": "serve/sfnx-nvfp4-8046.engine.log",
+ "lib_dirs": [
+  "/usr/local/cuda/bin",
+  "/usr/local/cuda/lib64"
+ ],
+ "host": "127.0.0.1",
+ "port": 8046,
+ "gpu": [
+  0,
+  1
+ ],
+ "sampling": {
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "presence_penalty": 1.0
+ },
+ "reasoning_close_retry": true
+}

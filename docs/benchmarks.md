@@ -1,0 +1,274 @@
+# Benchmarks
+
+Every speed number here was measured on the reference box — three Tesla V100-32GB cards on PCIe Gen3, no NVLink — with
+the build and config it came from. Correctness against llama.cpp is
+[docs/verification.md](verification.md).
+
+## How these are measured
+
+- **Through the front end** unless a row says the lab. Requests go to the served engine over HTTP via
+  `tools/strata_stream.py`, so tokenizer, streaming and the front end's own work are inside the number.
+- **Greedy** unless a row gives a sampling setting. `ref/edit1` is a code-edit prompt (636 tokens), `ref/code1` new
+  code (1,024), `ref/prose2` prose reasoning.
+- **Solo decode** (`serve/solo_decode.sh`) runs edit1 and code1 three times each against prod, prose2 five times since
+  it is sampled, and prints the engine's own line per request. **The lab** (`tools/lab.sh decode`) runs the same
+  prompts with seeds fixed.
+- **GPU utilization** is the mean over the run of all three cards, sampled during the run.
+- A range is the spread across runs, not a confidence interval.
+
+Decode speed is tokens a round over the round's time. One verify window checks the drafts (1 to 6, as many as pay at
+the request's measured acceptance: a 3-row window ~13 ms, 5 rows ~16) or up to 15 from n-gram lookup (~28 ms with 16),
+and costs the same however many survive. Code, and edits above all, draft well; prose drafts poorly — 47% of drafts
+accepted at prod's sampling, 34% at temperature 1.0. That difference is most of the spread in the tables below.
+
+## One request, Q4, prod's config
+
+`serve/sfnx.json`: int8 K/V and the arena, `ref/*.bin` through `front/`.
+
+| Workload | tok/s | Per round |
+| --- | --- | --- |
+| Code edit (`ref/edit1`), greedy | 366.9–381.6 | 11.0 tokens, ~29.5 ms |
+| New code (`ref/code1`), greedy | 200.4–229.1 | 3.8–4.6 tokens |
+| Prose reasoning (`ref/prose2`), temperature 0.6 | 134.4–140.8 | 2.1 tokens, ~15 ms |
+| Prose sampled, temperature 1.0, 1k-word prompt | 138.6–139.6 steady | GPUs 92–93% |
+| A short pi session (`serve/pi_session.sh`: pi fixes a bug and writes tests, 7–10 requests, 3k–9k-token prompts, sampled) | 168.7–176.4 | 3.2–3.4 tokens, ~19 ms |
+
+## Several conversations at once
+
+Throughput here is **output tokens a second summed over all the lanes**, with the per-conversation figure in brackets.
+Six requests of 1,000 random words, 1,000 tokens each, prose at temperature 1.0, steady part:
+
+| | tok/s combined | each |
+| --- | --- | --- |
+| Batched drafts (prod) | 280.3–290.9, GPUs 90% | ~47 |
+| `FNX_BATCH_DRAFTS=0`, one row a lane | 303.0–303.9 | ~51 |
+
+Six lanes of temperature-1.0 prose is the one load where batched drafts lose: their drafts stand ~70% of the time at
+one a lane, and the plan's cost model runs ~8% low on wide windows. Elsewhere it wins — 7–9% more output than one row a
+lane on the review-panel replay (296 against 318 s), and 4–43% ahead of any fixed count of drafts a lane on mixed
+traffic. See [docs/design.md](design.md).
+
+The same six lanes when each conversation carries ~160k tokens of context — 960k positions of K/V, read in one at a
+time and then decoded together (`serve/arena_long_check.sh`, 400 tokens a conversation): **237.6 tok/s combined, ~40
+a conversation**. Lower than the short-context number because attention runs over 960k positions instead of 6k, and
+holding them displaces experts: the pool lends 4.5 GiB of card 2's expert memory, and lent experts cost a batch 3.9–5.1%
+([docs/memory.md](memory.md)).
+
+## Prompts and first tokens
+
+| Workload | sFNX | With 1,024-row prompt chunks |
+| --- | --- | --- |
+| 30k random words, cold read (`serve/prompt_read.py`, 31,965 tokens) | 3,667 tok/s | 2,047 |
+| 114k-token prompt of source code, cold read (`serve/long_prompt.py`) | 3,373 tok/s (33.8 s), GPUs 93–97% | 1,855 |
+| After that 114k prompt, decode | 135.4 tok/s (150.1 on the reference's own tokens) | |
+| Warm turn: +2k tokens on a 30k conversation, first token (`serve/warm_ttft.py`) | 0.95 s median | |
+
+The prompt-path work behind those two reads: the attention exchange in pieces with its merge deferred, the expert
+kernel on raw `mma.m8n8k4`, the recurrent core in chunks, attention tiles of 32 positions, QSA in groups, and K/V by
+thirds. In the lab, a 30k read went 3,176 → 3,720 tok/s.
+
+## Whole sessions, replayed
+
+| Workload | sFNX |
+| --- | --- |
+| A code-review panel's first round (5 reviewers, 83 calls, prompts up to ~48k tokens, the recorded replies' lengths, two runs) | 264–271 s; 154.5–168.5 tok/s over the run; first token median 1.0 s; GPUs 90% |
+| A pi reviewer session (code-style reviewer's first round, 14 calls; its first call an 11k real prompt) | 96 s; 125.6 tok/s over the run |
+
+## Against this box's previous engine
+
+sFNX as prod runs it, against Strata as this box's service ran it before the switch: the same model file,
+`--batch 6 --batch-groups 3`, MTP drafts, 94% of the experts in VRAM. **These are our measurements of one Strata
+config on our hardware at one point in time** — not a statement about that engine today, and not a comparison anyone
+else should reproduce on different parts.
+
+| Workload | sFNX | Previous engine |
+| --- | --- | --- |
+| Code-review panel's first round, replayed | **264–271 s**, 154.5–168.5 tok/s | 484 s, 76.5 tok/s |
+| A pi reviewer session, replayed | **96 s**, 125.6 tok/s | 228 s |
+| Six requests decoding at once (combined) | **280.3–290.9** with batched drafts; 303.0–303.9 without | 198.7 tok/s |
+| One request, prose sampled at temperature 1.0 | **138.6–139.6** steady | 68.1 tok/s |
+| Warm turn, first token | **0.95 s** median | 2.07 s |
+| 30k random words, cold read | **3,667 tok/s** | 2,454 tok/s |
+| 114k prompt of source code, cold read | **3,373 tok/s** (33.8 s), GPUs 93–97% | 2,971 tok/s (38.4 s), GPUs ~73% |
+| After that 114k prompt, decode | **135.4 tok/s** | 72.9 tok/s |
+| Code-edit and new-code decode, prose reasoning, a short pi session | as the tables above | not measured |
+
+## Q8_0
+
+`serve/sfnx-q8.json` at 52 GiB of experts in RAM and lookup drafts capped at 7, against the same engine on the same
+files with its prod settings. Settings and the arena side of Q8: [docs/memory.md](memory.md).
+
+| Workload | sFNX Q8_0 | Previous engine |
+| --- | --- | --- |
+| One request (1k-word prompt, 1,000 tokens) | 88.9 tok/s — taken before the prompt passes below, so a floor | 53.1 tok/s |
+| Five at once, same (steady / over the run / first token median) | 180.3 / 123.8 tok/s / 7.7 s | 143.2 / 79.4 tok/s / 20.1 s |
+| New code (`ref/code1.bin`) through the API, temperature 0, three runs | 116.4 / 122.3 / 118.7 tok/s | 59.7 / 67.5 / 69.3 tok/s |
+| A code edit (`ref/edit1.bin`), same | 139.9 / 146.2 / 144.4 tok/s | 63.6 / 76.9 / 79.5 tok/s |
+
+Both start in ~310 s. Lab decode at 58 GiB with lookup drafts up to 15: code edit 137.8 tok/s (130.4 with lookup capped
+at 7), new code 111.5.
+
+## Two cards and one card
+
+The same engine built for fewer cards (`make FNX_NCARD=2`; [docs/config.md](config.md)), on GPUs 0 and 1, against
+Strata on the same cards (upstream `011c9e60` plus four commits of ours, the build this box ran as its service):
+prod's Strata flags without `--batch`, `--batch-groups` or vision, so its one request gets every slot; adding
+`--vram-reserve-later-mib` and `--spec 6` changed nothing. One request through each front end
+(`serve/solo_decode.sh`, `serve/prompt_read.py`, `serve/long_prompt.py`), 2026-10-26. **One Strata config on our
+hardware at one point in time**, as above.
+
+Two cards hold 15,806 of the 24,576 experts (64%; the engine moves the rest to RAM by itself at start), which serve
+97% of decode's picks on the routing profile. The sums between cards are fp16 pairs by default, as on three; with them the
+code and edit prompts are slightly over the exactness bar (code KL 7.5e-4 against 6.1e-4, edit 7.1e-6 against 5.2e-6; the same top-1 as fp32; [docs/verification.md](verification.md)). fp32 sums
+(`FNX_RING_F32=1`) are within it, at the cost shown.
+
+| One request | sFNX, 2 cards, fp16 sums | sFNX, 2 cards, fp32 sums | Strata, 2 cards |
+| --- | --- | --- | --- |
+| Code edit, greedy | **209.3–211.2 tok/s** | 152.7–154.4 | 130.6–134.7 |
+| New code, greedy | **136.5–162.9** | 107.0–112.2 | 93.8–98.7 |
+| Prose reasoning, prod's sampling | **108.9–119.1** | 90.0–93.8 | 64.5–68.2 |
+| 3k random words, cold read | **1,512–1,565 tok/s** | 1,543–1,564 | 934–952 |
+| 32k random words, cold read | **2,827–2,837** | 2,814–2,885 | 2,071–2,120 |
+| 114k prompt of source code, cold read | **42.1 s** | 42.7 s | 53.7 s |
+| After it, decode | **105.4 tok/s** | 78.0 | 69.6 |
+| Six at once, 1k-word prompts (over the run / best 3 s) | 157.7 / 249.3 tok/s | 125.8 / 170.9 | |
+| GPUs | 48% / 48% | 53% / 53% | 27% / 32% |
+
+Exactness on two cards with fp32 sums, against llama.cpp CUDA (`lab.sh exact`): KL mean 5.73e-4 code, 3.14e-6 edit, 4.01e-3 on the
+62k prompt, 7.89e-3 on the picture, every prompt within the bar; windows of 1–16 rows and batched lanes give the same
+tokens as 5-row windows and lanes alone. fp32 sums cost a quarter to a third of one request's decode where the bytes
+they add should cost microseconds a sum: not traced yet.
+
+With the fp16 default (`lab.sh exact base`, 2026-10-27):
+
+| Prompt | Top-1 | KL mean, fp16 | fp32 | Bar (1.25x llama.cpp's CPU against CUDA; 62k: 1.0x) |
+| --- | --- | --- | --- | --- |
+| Code | 297/300 | 7.48e-4, over | 5.73e-4 | 6.06e-4 |
+| Edit | 300/300 | 7.14e-6, over | 3.14e-6 | 5.15e-6 |
+| 62k prompt | 195/200 | 3.73e-3 | 4.01e-3 | within |
+| Picture | 197/200 | 4.38e-3 | 7.89e-3 | within |
+
+Top-1 is the same as fp32's on every prompt, and on the 62k prompt and the picture fp16 is the closer of the two.
+Windows of 1–16 rows and batched lanes (with drafts, and sampled) give the same tokens as 5-row windows and lanes
+alone.
+
+**One card: use Strata.** Built and run once (6,415 experts in VRAM, 26%: 73% of decode's picks), sFNX reads every
+expert it lacks over the card's one PCIe link and loses to Strata, which computes part of the misses on the CPU next
+to the RAM:
+
+| One request, one card | sFNX | Strata |
+| --- | --- | --- |
+| Code edit / new code / prose | 37.9–38.7 / 33.6–34.4 / 36.9–39.4 tok/s | 109.7–110.8 / 80.8–81.1 / 60.7–64.2 |
+| 3k / 32k random words, cold read | 210–215 / 246–247 tok/s | 597–603 / 1,285–1,308 |
+| 114k prompt, cold read; decode after | 446 s; 28.8 tok/s | 98.9 s; 58.0 |
+
+The one-card build is not in this repo; `FNX_NCARD` takes 2 or 3.
+
+## Qwen3.8-27B
+
+The family's dense model at Q8_0 (`make FNX_MODEL=27b`, [docs/config.md](config.md#model)), on the same box,
+2026-10-29.
+
+**One request** (`bin/fnx_run decode`, the lab's runs: edit1 and code1 greedy, prose2 at prod's sampling, seeds 1-5;
+the 27B loads plain, so `fnx_run` stands in for `tools/lab.sh decode`). GPUs 97% busy, 160 W a card.
+
+| Workload | tok/s | Per round |
+| --- | --- | --- |
+| Code edit (`ref/edit1`), greedy | 317.9 | 11.2 tokens, 35.1 ms |
+| New code (`ref/code1`), greedy | 156.9 | 3.5 tokens, 22.4 ms |
+| Prose reasoning (`ref/prose2`), temperature 0.6 | 114.0 | 2.2 tokens, 19.3 ms |
+
+**Several conversations at once** (`bin/batch_test`: `ref/long2`, `ref/code1`, `ref/long2` dealt round the lanes, 64
+tokens each, greedy). Tokens a second, summed over the lanes:
+
+| Lanes | One row a lane | With lookup and draft-layer drafts |
+| --- | --- | --- |
+| 1 | 53.8 | 107.7 |
+| 2 | 104.0 | 170.4 |
+| 3 | 147.4 | 180.1 |
+| 6 | 204.8 | 223.9 |
+
+**Windows by row count** (`S27_BENCH=1 bin/s27_run`, GPU time, median of 15):
+
+| Rows | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ms | 16.1 | 16.9 | 17.9 | 18.9 | 21.1 | 21.9 | 24.8 | 32.1 | 42.8 |
+
+One row reads 9.2 GB a card: ~570 GB/s of the cards' 880.
+
+**Prompts** (`bin/s27_run`: the prompt but its last token through the prompt path). Prompts used: the first 8,192 and
+32,768 tokens of `ref/long64`, then `ref/long64` and `ref/long114` whole. GPUs 98% busy, 182 W a card.
+
+| Prompt | Read in | tok/s |
+| --- | --- | --- |
+| 8,192 tokens | 3.36 s | 2,435 |
+| 32,768 | 14.47 s | 2,264 |
+| 62,794 | 31.95 s | 1,965 |
+| 114,000 | 71.16 s | 1,602 |
+
+**Where a prompt chunk's time goes.** A 4,096-row chunk at the start of `ref/long64`, by part (`FNX_PF_SKIP` with
+`FNX_PF_SKIP_CONFIRM=1`, with each sum run after its half rather than beside the other chunk):
+
+| Part | Time a chunk |
+| --- | --- |
+| The dense products and the recurrent core | 1.23 s |
+| The sums | 0.65 s |
+| Attention | grows with the position: ~0 at the start, 0.64 s at 28k, 1.3 s at 57k |
+
+With two chunks a pass, each half's sum crosses the links while the other chunk computes: 8,192 rows in 3.2 s at the
+start, against 3.9 s run one after another. f16 scores (the default) read 4–7% faster than f32 (32k: 2,187 against
+2,096 tok/s).
+
+**On two cards** (`make FNX_MODEL=27b FNX_NCARD=2`, GPUs 1 and 2, the socket they share; 12 query heads and 2 KV heads
+a card, 13.6 GB of weights a card a row), the same runs, 2026-10-29. GPUs 99% busy, 172 W a card.
+
+| | Two cards | Three |
+| --- | --- | --- |
+| Code edit, greedy | 255.2 | 317.9 |
+| New code, greedy | 133.4 | 156.9 |
+| Prose reasoning, temperature 0.6 | 88.3 | 114.0 |
+| One lane, one row a window | 41.8 | 53.8 |
+| Six lanes, one row each | 176.5 | 204.8 |
+| Six lanes with drafts | 183.8 | 223.9 |
+| Prompt: 8,192 / 32,768 / 62,794 tokens (`bin/fnx_run read`) | 2,098 / 1,796 / 1,511 | 2,435 / 2,264 / 1,965 |
+
+`bin/s27_probe` (the weight reading alone): a 1-row window 17.6 ms on two cards, 12.0 on three. Four cards build
+(`FNX_NCARD=4`: 6 query heads and one KV head a card) and have never run: this box has three.
+
+**The other engines, the same model.** llama.cpp (a37cc46, its layer split over the three cards) decodes ~24 tok/s, one
+request.
+
+1Cat-vLLM 1.5.1 run here on GPUs 1 and 2 with P2P (`quality-test/contenders/run-27b-1cat.sh` on the box, its model
+taken from `MODEL`), given the same token ids (`/v1/completions`; decode timed from the first token to the last,
+prose2 seeds 1-5 at prod's sampling with top-k 20), 2026-10-29: Qwen's own FP8 checkpoint (`Qwen/Qwen3.8-27B-FP8`,
+29 GB, the bytes of Q8_0's 29 GB), with its DFlash2 draft of 7 tokens and without, and the QUASAR NVFP4 checkpoint
+(20 GB) with DFlash2. GPUs 98–100% busy, 161–165 W a card.
+
+| | sFNX, two cards (Q8_0) | 1Cat FP8, DFlash2 | 1Cat FP8, no drafts | 1Cat NVFP4, DFlash2 | sFNX, three |
+| --- | --- | --- | --- | --- | --- |
+| Code edit, greedy (every run stops at token 636) | 255.2 | 223.9 | 38.9 | 252.3 | 317.9 |
+| New code, greedy | 133.4 | 150.4 | 38.9 | 184.1 | 156.9 |
+| Prose reasoning, temperature 0.6 | 88.3 | 68.8 | 38.0 | 77.5 | 114.0 |
+| One token a window, no drafts | 41.8 | | 38.9 | | 53.8 |
+| One lane of `ref/long2`, greedy, with drafts | 85.5 | | | 77.9 | 107.7 |
+| Prompt: 8,192 / 32,768 / 62,794 tokens | 2,098 / 1,796 / 1,511 | 1,728 / 1,603 / 1,421 | 1,792 / 1,679 / 1,470 | 1,756 / 1,618 / 1,427 | 2,435 / 2,264 / 1,965 |
+
+At the same bytes (FP8 against Q8_0) the engines alone are within 7% (41.8 against 38.9 tok/s); the drafts make the
+rest. sFNX's lookup drafts take the code edit, its draft layer the prose; DFlash2 takes new code. NVFP4's fewer bytes
+lift 1Cat on every decode row. Its DFlash2 accepted 2.6–3.4 tokens a step over these runs together (its log does not
+split them by prompt). Several lanes at once were not measured alike: 1Cat reads the lanes' prompts in turn, so
+batch_test's 64-token lanes barely overlap. Its own published numbers, which this box does not reproduce: FP8 on two
+cards 69–73 tok/s without drafts; 222–225 at six lanes with NVFP4 and DFlash2. 1Cat cannot split the 27B's 4 KV heads
+over three cards.
+
+## The reference implementation on the same cards
+
+Upstream llama.cpp (a37cc46, same model, all layers on the three cards, `llama-bench`): 46.9 tok/s decode and 439 tok/s
+at pp512 with a layer split; 35.1 and 162 with its tensor split.
+
+## Numbers this repo no longer publishes
+
+Earlier revisions compared the box against other engines and other owners' rigs — figures taken from posts, issue
+threads and model cards, on prompts and hardware we cannot see. They are gone: they move under us, we cannot re-run
+them, and a table that ranks someone else's engine on our prompts is not ours to publish. `git log -p README.md` has
+them with their links, if a future comparison needs them again.
