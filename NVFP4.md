@@ -109,15 +109,15 @@ Build host: 2×Tesla V100-32GB (PG500-216 + V100-PCIE-32GB), sm_70, PCIe Gen3 x8
 | --- | --- | --- | --- |
 | Single-row greedy decode, `edit1` | 63.3 tok/s | — | 73.2 tok/s (13.65 ms/window) |
 | MTP draft decode, `edit1`, 512 tokens | 145.9–146.2 tok/s | 146.2 tok/s | 209.4–211.0 tok/s |
-| 114K-token prompt prefill, big-job q8_1 | 804 tok/s (141.83 s) | — | — |
-| 114K-token prompt prefill, tensor-core NVFP4 | — | 2007 tok/s (56.80 s, 2.50×) | not re-run |
+| 114K-token prompt prefill, tensor-core NVFP4 | — | 2007 tok/s (56.80 s) | not re-run |
 | 114K-context decode, MTP | 79.4 tok/s | 87.7 tok/s | not re-run |
-| 683-token prompt prefill, `edit1` | 284 tok/s (2.41 s) | 288–312 tok/s (2.19–2.37 s) | not re-run |
+| 683-token prompt prefill, `edit1` | — | 288–312 tok/s (2.19–2.37 s) | not re-run |
 
-The Tensor-core NVFP4 column is the 2026-12-15 prefill round. The final W10 tree was not re-run for the 114K or
-683-token prefill. Throughput on this host varied between measurement windows; the optimization ledger records the
-individual A/B controls and the drift. The initial port numbers and the final A/B numbers are observed values, not a
-controlled speedup claim.
+Only NVFP4-path measurements are shown; the earlier big-job q8_1 prefill baseline is omitted. The Tensor-core NVFP4
+column is the 2026-12-15 prefill round. The final W10 tree was not re-run for the 114K or 683-token prefill.
+Throughput on this host varied between measurement windows; the optimization ledger records the individual A/B
+controls and the drift. The initial port numbers and the final A/B numbers are observed values, not a controlled
+speedup claim.
 
 Not run in this port: numeric logits parity against llama.cpp, the 60-question quality instrument, and
 `262144 × batch 3`. A 131072-token context was the largest measured. The vision smoke test passed with the 8001
